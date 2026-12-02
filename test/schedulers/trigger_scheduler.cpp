@@ -31,7 +31,29 @@ template <typename T>
 constexpr auto type_string =
     stdx::ct_string<stdx::type_as_string<T>().size() + 1>{
         stdx::type_as_string<T>()};
+
+std::function<void()> interrupt_fn{};
+
+struct test_concurrency_policy {
+    struct interrupt {
+        ~interrupt() {
+            if (interrupt_fn) {
+                interrupt_fn();
+            }
+        }
+    };
+
+    template <typename = void, typename F, typename... Pred>
+    static auto call_in_critical_section(F &&f, Pred &&...) -> decltype(auto) {
+        [[maybe_unused]] interrupt raii_interrupt{};
+        return std::forward<F>(f)();
+    }
+};
 } // namespace
+
+template <>
+[[maybe_unused]] inline auto conc::injected_policy<> =
+    test_concurrency_policy{};
 
 TEST_CASE("trigger_scheduler fulfils concept", "[trigger_scheduler]") {
     STATIC_CHECK(async::scheduler<async::trigger_scheduler<"name">>);
@@ -407,4 +429,41 @@ TEMPLATE_TEST_CASE("cancel one trigger", "[trigger_scheduler]",
     CHECK(var1 == 0);
     CHECK(var2 == 17);
     CHECK(async::triggers<Name>.empty());
+}
+
+TEMPLATE_TEST_CASE("stop a task while it is being triggered", "[timer_manager]",
+                   decltype([] {})) {
+    constexpr auto name = type_string<TestType>;
+    using Name = async::trigger_name<name>;
+    auto s = async::trigger_scheduler<name>{};
+
+    int var1{};
+    async::sender auto sndr1 =
+        async::start_on(s, async::just_result_of([&] { var1 = 42; }));
+    auto stop_handle = async::start_detached_stoppable(sndr1);
+
+    int var2{};
+    async::sender auto sndr2 =
+        async::start_on(s, async::just_result_of([&] { var2 = 17; }));
+    CHECK(async::start_detached(sndr2));
+
+    interrupt_fn = [&] {
+        interrupt_fn = {};
+        CHECK(stop_handle.request_stop());
+    };
+
+    async::run_triggers<name>();
+    // 1. request_stop causes a dequeue right after the queue is swapped
+    // (get_queue in run_policy::all::run)
+
+    // 2. this dequeues the sndr1_task from an empty queue (tasks[0]) setting
+    // tasks[0] head to sndr2_task and setting sndr1_task next to null
+
+    // 3. when run_policy::all::run calls pop on the q, it just gets sndr1_task
+    // and that's the end of the queue
+
+    CHECK(async::triggers<Name>.empty());
+    CHECK(var1 == 42); // request_stop was too late after we called
+                       // run_triggers, that's OK
+    CHECK(var2 == 17); // should run anyway
 }
