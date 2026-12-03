@@ -18,7 +18,7 @@
 namespace async {
 // NOLINTNEXTLINE(*-special-member-functions)
 template <typename... Args> struct trigger_task {
-    bool pending{};
+    trigger_state state{trigger_state::INACTIVE};
     trigger_task *prev{};
     trigger_task *next{};
 
@@ -113,18 +113,20 @@ struct trigger_manager
 
     template <typename QueuePolicy> auto enqueue(task_t &t) -> bool {
         return conc::call_in_critical_section<mutex>([&]() -> bool {
-            auto const added = not std::exchange(t.pending, true);
-            if (added) {
+            if (t.state == trigger_state::INACTIVE) {
+                t.state = trigger_state::QUEUED;
                 ++this->task_count;
                 QueuePolicy::push(this->tasks[0], t);
+                return true;
             }
-            return added;
+            return false;
         });
     }
 
     auto dequeue(task_t &t) -> bool {
         return conc::call_in_critical_section<mutex>([&]() -> bool {
-            if (std::exchange(t.pending, false)) {
+            if (t.state == trigger_state::QUEUED) {
+                t.state = trigger_state::INACTIVE;
                 this->tasks[0].remove(std::addressof(t));
                 --this->task_count;
                 return true;

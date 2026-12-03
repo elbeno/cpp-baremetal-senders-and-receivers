@@ -9,7 +9,32 @@
 #include <utility>
 
 namespace async {
+enum struct trigger_state : std::uint8_t { INACTIVE, QUEUED, PROCESSING };
+
 namespace requeue_policy {
+constexpr auto activate(auto task) {
+    if constexpr (requires { task->pending; }) {
+        task->pending = true;
+    } else {
+        task->state = trigger_state::QUEUED;
+    }
+}
+
+constexpr auto defer(auto &task) {
+    if constexpr (requires { task.pending; }) {
+    } else {
+        task.state = trigger_state::PROCESSING;
+    }
+}
+
+constexpr auto deactivate(auto task) {
+    if constexpr (requires { task->pending; }) {
+        task->pending = false;
+    } else {
+        task->state = trigger_state::INACTIVE;
+    }
+}
+
 struct immediate {
     template <auto P, typename>
     [[nodiscard]] constexpr static auto get_queue(auto &queues LIFETIMEBOUND)
@@ -23,7 +48,7 @@ struct immediate {
             [&]() -> typename Q::pointer {
                 if (not std::empty(q)) {
                     auto task = q.pop_front();
-                    task->pending = false;
+                    deactivate(task);
                     return task;
                 }
                 return nullptr;
@@ -38,14 +63,14 @@ struct immediate {
             conc::call_in_critical_section<Mutex>([&]() -> typename Q::pointer {
                 if (not std::empty(q)) {
                     auto t = q.pop_front();
-                    t->pending = false;
+                    deactivate(t);
                     return t;
                 }
                 return nullptr;
             });
         if (task and not std::forward<F>(f)(task)) {
             conc::call_in_critical_section<Mutex>([&] {
-                task->pending = true;
+                activate(task);
                 q.push_front(task);
             });
         }
@@ -56,16 +81,19 @@ struct immediate {
 struct deferred {
     template <auto P, typename Mutex>
     [[nodiscard]] constexpr static auto get_queue(auto &queues) {
-        return conc::call_in_critical_section<Mutex>(
-            [&] { return std::exchange(queues[P], {}); });
+        return conc::call_in_critical_section<Mutex>([&] {
+            for (auto &task : queues[P]) {
+                defer(task);
+            }
+            return std::exchange(queues[P], {});
+        });
     }
 
     template <typename Mutex, typename Q>
     [[nodiscard]] constexpr static auto pop(Q &q) -> typename Q::pointer {
         if (not std::empty(q)) {
             auto task = q.pop_front();
-            conc::call_in_critical_section<Mutex>(
-                [&] { task->pending = false; });
+            conc::call_in_critical_section<Mutex>([&] { deactivate(task); });
             return task;
         }
         return nullptr;
@@ -77,11 +105,10 @@ struct deferred {
         typename Q::pointer {
         if (not std::empty(q)) {
             auto task = q.pop_front();
-            conc::call_in_critical_section<Mutex>(
-                [&] { task->pending = false; });
+            conc::call_in_critical_section<Mutex>([&] { deactivate(task); });
             if (not std::forward<F>(f)(task)) {
                 conc::call_in_critical_section<Mutex>([&] {
-                    task->pending = true;
+                    activate(task);
                     defer_q.push_back(task);
                 });
             }
